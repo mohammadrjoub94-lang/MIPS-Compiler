@@ -1,0 +1,25 @@
+"""Unified interface shared by every optimization pass."""
+
+
+class OptimizationPass:
+    """One switchable optimization.
+
+    flag        : command-line name (`--opt <flag>`)
+    title       : human-readable name
+    stage       : "ast"     -> run(program) returns an optimized Program
+                  "codegen" -> run(codegen) installs hooks on a CodeGen instance
+                  "mips"    -> run(lines) returns optimized assembly lines
+    metrics     : pass-specific counters, filled in while the pass runs
+    """
+    flag = ""
+    title = ""
+    stage = ""
+
+    def __init__(self):
+        self.metrics = {}
+
+    def count(self, key, n=1):
+        self.metrics[key] = self.metrics.get(key, 0) + n
+
+    def run(self, target):
+        raise NotImplementedError
