@@ -1,0 +1,54 @@
+"""Strength reduction (code generator).
+
+Replaces a multiplication by a constant power of two with a cheaper
+instruction:
+
+    x * 2    li  $t1, 2  / mul $t2, $t0, $t1    ->  addu $t1, $t0, $t0
+    x * 8    li  $t1, 8  / mul $t2, $t0, $t1    ->  sll  $t1, $t0, 3
+
+Works for the constant on either side. Safety: for every 32-bit x,
+x * 2^k == x << k (mod 2^32), and x * 2 == x + x (mod 2^32). `addu` is used
+rather than `add` because, like `mul`, it wraps instead of trapping on overflow.
+Constants 0 and 1 are left to algebraic simplification; other constants keep
+`mul`, because shift-and-add sequences would make the code longer.
+"""
+
+from ast_nodes import Const
+from optimizations.base import OptimizationPass
+
+
+def power_of_two(v):
+    return v >= 2 and v & (v - 1) == 0
+
+
+class StrengthReduction(OptimizationPass):
+    flag = "sr"
+    title = "Strength reduction"
+    stage = "codegen"
+
+    def __init__(self):
+        super().__init__()
+        self.metrics = {"mul_to_sll": 0, "mul_to_add": 0}
+
+    def run(self, cg):
+        original = cg.gen_binop
+
+        def gen_binop(e):
+            if e.op == "*":
+                for const, other in ((e.right, e.left), (e.left, e.right)):
+                    if isinstance(const, Const) and power_of_two(const.value) \
+                            and not isinstance(other, Const):
+                        a = cg.gen_expr(other)
+                        r = cg.alloc(e.line)
+                        if const.value == 2:
+                            cg.emit("addu", r, a, a)       # addu: wraps like mul, never traps
+                            self.count("mul_to_add")
+                        else:
+                            cg.emit("sll", r, a, str(const.value.bit_length() - 1))
+                            self.count("mul_to_sll")
+                        cg.release(a)
+                        return r
+            return original(e)
+
+        cg.gen_binop = gen_binop
+        return cg
