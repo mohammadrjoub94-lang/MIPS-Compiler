@@ -1,0 +1,18 @@
+// sample8: algebraic identities and powers of two
+// targets: alg (x+0, x*1, x*0, x-x ...), sr (x*2, x*4, x*8)
+int x = 6;
+int w = 9;
+int n;
+int y;
+int z;
+int k;
+y = x * 1;
+z = w + 0;
+k = n - n;
+print(y + z + k);
+print(x * 0 + 0 * w + (x - 0));
+print(x * 2);
+print(x * 4 + w * 8);
+for (n = 0; n < 3; n = n + 1) {
+    print(n * 16 + 1 * n);
+}
