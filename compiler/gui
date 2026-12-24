@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""Desktop GUI for the MiniC -> MIPS32 compiler (standard-library tkinter only).
+
+    python gui.py
+
+Layout
+  header   : title + current file
+  toolbar  : Open, Save .asm, optimization picker, Compile & Run (F5), comment toggle
+  cards    : baseline / optimized instruction counts, reduction, executed
+             instructions, lw+sw, and the output-equivalence badge
+  middle   : source editor (line numbers + syntax colours) | baseline asm | optimized asm
+  bottom   : what each version prints | per-pass metrics table (or the error)
+"""
+
+import os
+import queue
+import re
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ROOT)
+
+from compiler import compile_source, count_instructions  # noqa: E402
+from errors import CompileError  # noqa: E402
+from mips_sim import SimError, run  # noqa: E402
+from optimizations import PASSES  # noqa: E402
+
+ALL_FLAGS = ["cp", "copy", "cf", "alg", "uce", "dce", "sr", "isel", "ldst", "jump", "peep"]
+ALL_LABEL = "all  -  every optimization together"
+MAX_STEPS = 2_000_000          # simulation step limit: stops infinite loops
+
+# colours
+BG = "#eef1f5"
+PANEL = "#ffffff"
+HEADER = "#1e293b"
+ACCENT = "#2563eb"
+ACCENT_HOVER = "#1d4ed8"
+TEXT = "#1f2937"
+MUTED = "#6b7280"
+BORDER = "#d7dce3"
+GREEN, GREEN_BG = "#15803d", "#dcfce7"
+RED, RED_BG = "#b91c1c", "#fee2e2"
+CODE_BG = "#fbfcfd"
+
+SRC_KEYWORDS = r"\b(int|if|else|while|for|return|print)\b"
+
+
+# ------------------------------------------------------------------ helpers
+def pick_font(candidates, size, fallback):
+    families = set(tkfont.families())
+    for name in candidates:
+        if name in families:
+            return (name, size)
+    return (fallback, size)
+
+
+def option_labels():
+    return ["none  -  baseline only"] + [f"{f}  -  {cls.title}" for f, cls in PASSES.items()] + [ALL_LABEL]
+
+
+def parse_selection(text):
+    """Picker text -> list of flags. Accepts 'none', 'all', 'cf - Constant folding',
+    or a typed list such as 'cp,cf' / 'cp+cf'."""
+    text = text.split("  -  ", 1)[0].strip()
+    if text in ("", "none"):
+        return []
+    if text == "all":
+        return list(ALL_FLAGS)
+    flags = [f.strip() for f in text.replace("+", ",").split(",") if f.strip()]
+    bad = [f for f in flags if f not in PASSES]
+    if bad:
+        raise ValueError(f"Unknown flag(s): {', '.join(bad)}\nChoose from: {', '.join(PASSES)}")
+    return flags
+
+
+def simulate(asm):
+    """Return (result or None, error text or None)."""
+    try:
+        return run(asm, max_steps=MAX_STEPS), None
+    except SimError as e:
+        return None, str(e)
+
+
+def compile_and_run(source, flags):
+    """Everything the GUI shows, computed off the UI thread."""
+    base_asm, _ = compile_source(source, [])
+    opt_asm, passes = compile_source(source, flags)
+    base_sim, base_err = simulate(base_asm)
+    opt_sim, opt_err = simulate(opt_asm)
+    return {"flags": flags, "base_asm": base_asm, "opt_asm": opt_asm, "passes": passes,
+            "base_lines": count_instructions(base_asm), "opt_lines": count_instructions(opt_asm),
+            "base_sim": base_sim, "base_err": base_err, "opt_sim": opt_sim, "opt_err": opt_err}
+
+
+def strip_comments(asm):
+    return "\n".join(l for l in asm.splitlines() if not l.strip().startswith("#"))
+
+
+# ------------------------------------------------------------------ widgets
+class CodeView(tk.Frame):
+    """Text widget with a line-number gutter, scrollbars and syntax colours."""
+
+    def __init__(self, master, mono, readonly=False, language="asm"):
+        super().__init__(master, bg=PANEL)
+        self.readonly, self.language = readonly, language
+        self.gutter = tk.Text(self, width=4, height=1, font=mono, bg="#f1f3f6", fg="#9aa3af",
+                              relief="flat", borderwidth=0, padx=6, pady=6,
+                              state="disabled", takefocus=0, cursor="arrow")
+        self.text = tk.Text(self, font=mono, wrap="none", undo=not readonly, height=1, width=20,
+                            relief="flat", borderwidth=0, padx=8, pady=6,
+                            bg=CODE_BG, fg=TEXT, insertbackground=TEXT,
+                            selectbackground="#bfdbfe", highlightthickness=0)
+        ys = ttk.Scrollbar(self, orient="vertical", command=self._yview)
+        xs = ttk.Scrollbar(self, orient="horizontal", command=self.text.xview)
+        self.ys = ys
+        self.text.configure(yscrollcommand=self._on_scroll, xscrollcommand=xs.set)
+        self.gutter.grid(row=0, column=0, sticky="ns")
+        self.text.grid(row=0, column=1, sticky="nsew")
+        ys.grid(row=0, column=2, sticky="ns")
+        xs.grid(row=1, column=1, sticky="ew")
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(1, weight=1)
+
+        bold = (mono[0], mono[1], "bold")
+        tags = {"comment": {"foreground": "#8b95a3"},
+                "keyword": {"foreground": "#7c3aed", "font": bold},
+                "number": {"foreground": "#c2410c"},
+                "label": {"foreground": "#0f766e", "font": bold},
+                "directive": {"foreground": "#7c3aed"},
+                "opcode": {"foreground": "#1d4ed8", "font": bold},
+                "register": {"foreground": "#9d174d"},
+                "error": {"background": RED_BG},
+                "err": {"foreground": RED}}
+        for name, opts in tags.items():
+            self.text.tag_configure(name, **opts)
+        self.text.tag_raise("comment")   # numbers inside comments stay grey
+        self.text.tag_raise("error")
+        if readonly:
+            self.text.configure(state="disabled")
+        else:
+            self._pending = None
+            self.text.bind("<<Modified>>", self._on_modified)
+
+    # scrolling keeps the gutter aligned
+    def _yview(self, *args):
+        self.text.yview(*args)
+        self.gutter.yview(*args)
+
+    def _on_scroll(self, first, last):
+        self.ys.set(first, last)
+        self.gutter.yview_moveto(first)
+
+    def _on_modified(self, _event):
+        if self.text.edit_modified():
+            self.text.edit_modified(False)
+            if self._pending:
+                self.after_cancel(self._pending)
+            self._pending = self.after(150, self.refresh)
+
+    def refresh(self):
+        self._pending = None
+        self._update_gutter()
+        self._highlight()
+
+    def _update_gutter(self):
+        n = int(self.text.index("end-1c").split(".")[0])
+        self.gutter.configure(state="normal", width=max(3, len(str(n))) + 1)
+        self.gutter.delete("1.0", "end")
+        self.gutter.insert("1.0", "\n".join(str(i).rjust(len(str(n))) for i in range(1, n + 1)))
+        self.gutter.configure(state="disabled")
+        self.gutter.yview_moveto(self.text.yview()[0])
+
+    def _tag(self, name, pattern, group=0, flags=0):
+        content = self.text.get("1.0", "end-1c")
+        for m in re.finditer(pattern, content, flags):
+            self.text.tag_add(name, f"1.0+{m.start(group)}c", f"1.0+{m.end(group)}c")
+
+    def _highlight(self):
+        for name in ("comment", "keyword", "number", "label", "directive", "opcode", "register"):
+            self.text.tag_remove(name, "1.0", "end")
+        if self.language == "source":
+            self._tag("keyword", SRC_KEYWORDS)
+            self._tag("number", r"\b\d+\b")
+            self._tag("comment", r"//[^\n]*|/\*.*?\*/", flags=re.S)
+        else:
+            self._tag("opcode", r"^[ \t]+([a-z]+)\b", group=1, flags=re.M)
+            self._tag("register", r"\$[a-z0-9]+")
+            self._tag("number", r"(?<![\w$])-?\d+\b")
+            self._tag("label", r"^[A-Za-z_][\w.]*:", flags=re.M)
+            self._tag("directive", r"^\s*(\.\w+)", group=1, flags=re.M)
+            self._tag("comment", r"#[^\n]*")
+
+    def set(self, content, tag=None):
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", content, tag or ())
+        self.text.edit_reset()
+        self.text.edit_modified(False)
+        if self.readonly:
+            self.text.configure(state="disabled")
+        self.refresh()
+
+    def get(self):
+        return self.text.get("1.0", "end-1c")
+
+
+class Card(tk.Frame):
+    """A small statistic tile: caption on top, big value below."""
+
+    def __init__(self, master, caption, ui, big):
+        super().__init__(master, bg=PANEL, highlightbackground=BORDER, highlightthickness=1,
+                         padx=14, pady=8)
+        self.caption = tk.Label(self, text=caption, bg=PANEL, fg=MUTED, font=ui, anchor="w")
+        self.value = tk.Label(self, text="-", bg=PANEL, fg=TEXT, font=big, anchor="w")
+        self.detail = tk.Label(self, text=" ", bg=PANEL, fg=MUTED, font=ui, anchor="w")
+        for w in (self.caption, self.value, self.detail):
+            w.pack(fill="x")
+
+    def show(self, value, detail=" ", fg=TEXT, bg=PANEL):
+        self.configure(bg=bg)
+        for w in (self.caption, self.value, self.detail):
+            w.configure(bg=bg)
+        self.value.configure(text=value, fg=fg)
+        self.detail.configure(text=detail)
+
+
+def section(master, title, ui_bold):
+    """White panel with a heading; returns (frame, body, heading label)."""
+    frame = tk.Frame(master, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+    head = tk.Label(frame, text=title, bg=PANEL, fg=TEXT, font=ui_bold, anchor="w", padx=10, pady=6)
+    head.pack(fill="x")
+    tk.Frame(frame, bg=BORDER, height=1).pack(fill="x")
+    body = tk.Frame(frame, bg=PANEL)
+    body.pack(fill="both", expand=True)
+    return frame, body, head
+
+
+def flat_button(master, text, command, ui, primary=False):
+    bg, fg, hover = (ACCENT, "white", ACCENT_HOVER) if primary else (PANEL, TEXT, "#e5e7eb")
+    b = tk.Button(master, text=text, command=command, bg=bg, fg=fg, font=ui,
+                  activebackground=hover, activeforeground=fg, relief="flat",
+                  borderwidth=0, padx=14, pady=5, cursor="hand2",
+                  highlightthickness=1, highlightbackground=ACCENT if primary else BORDER)
+    b.bind("<Enter>", lambda e: b.configure(bg=hover) if str(b["state"]) == "normal" else None)
+    b.bind("<Leave>", lambda e: b.configure(bg=bg))
+    return b
+
+
+# ---------------------------------------------------------------------- app
+class CompilerGUI:
+    def __init__(self, root):
+        self.root = root
+        self.path = None
+        self.last = None            # last successful compile result
+        self.results = queue.Queue()
+        self.mono = pick_font(("Consolas", "Cascadia Mono", "Menlo", "DejaVu Sans Mono",
+                               "Courier New"), 10, "TkFixedFont")
+        ui_name = pick_font(("Segoe UI", "Helvetica Neue", "DejaVu Sans", "Arial"), 10, "TkDefaultFont")[0]
+        self.ui = (ui_name, 10)
+        self.ui_bold = (ui_name, 10, "bold")
+        self.big = (ui_name, 16, "bold")
+
+        root.title("MiniC -> MIPS32 Compiler")
+        root.configure(bg=BG)
+        w = min(1440, root.winfo_screenwidth() - 40)
+        h = min(900, root.winfo_screenheight() - 90)
+        root.geometry(f"{w}x{h}+10+10")
+        root.minsize(1000, 640)
+        self.style()
+
+        self.build_header()
+        self.build_toolbar()
+        self.build_cards()
+        self.status = tk.Label(root, text="Ready  -  press F5 to compile & run", bg=HEADER,
+                               fg="#cbd5e1", font=self.ui, anchor="w", padx=12, pady=3)
+        self.status.pack(side="bottom", fill="x")
+        self.build_body()
+
+        root.bind("<F5>", lambda e: self.compile())
+        root.bind("<Control-o>", lambda e: self.load())
+        root.bind("<Control-s>", lambda e: self.save())
+        sample = os.path.join(ROOT, "tests", "sample1.txt")
+        if os.path.exists(sample):
+            self.open_path(sample)
+
+    def style(self):
+        s = ttk.Style()
+        try:
+            s.theme_use("clam")
+        except tk.TclError:
+            pass
+        s.configure("TPanedwindow", background=BG)
+        s.configure("Treeview", font=self.ui, rowheight=24, background=PANEL,
+                    fieldbackground=PANEL, foreground=TEXT, borderwidth=0)
+        s.configure("Treeview.Heading", font=self.ui_bold, background="#f1f3f6",
+                    foreground=TEXT, relief="flat")
+        s.map("Treeview", background=[("selected", "#dbeafe")], foreground=[("selected", TEXT)])
+        s.configure("TCombobox", padding=4)
+        s.configure("Vertical.TScrollbar", background="#e5e7eb", troughcolor=PANEL,
+                    bordercolor=PANEL, arrowcolor=MUTED)
+        s.configure("Horizontal.TScrollbar", background="#e5e7eb", troughcolor=PANEL,
+                    bordercolor=PANEL, arrowcolor=MUTED)
+
+    # ------------------------------------------------------------ layout
+    def build_header(self):
+        bar = tk.Frame(self.root, bg=HEADER, padx=14, pady=8)
+        bar.pack(side="top", fill="x")
+        tk.Label(bar, text="MiniC  \u2192  MIPS32 Compiler", bg=HEADER, fg="white",
+                 font=(self.ui[0], 14, "bold")).pack(side="left")
+        tk.Label(bar, text="   baseline vs optimized, checked in the simulator", bg=HEADER,
+                 fg="#94a3b8", font=self.ui).pack(side="left")
+        self.file_label = tk.Label(bar, text="no file", bg=HEADER, fg="#cbd5e1", font=self.ui)
+        self.file_label.pack(side="right")
+
+    def build_toolbar(self):
+        bar = tk.Frame(self.root, bg=BG, padx=10, pady=8)
+        bar.pack(side="top", fill="x")
+        flat_button(bar, "\U0001F4C2  Open", self.load, self.ui).pack(side="left")
+        flat_button(bar, "\U0001F4BE  Save .asm", self.save, self.ui).pack(side="left", padx=(6, 20))
+        tk.Label(bar, text="Optimization", bg=BG, fg=TEXT, font=self.ui_bold).pack(side="left")
+        self.opt = tk.StringVar(value=option_labels()[0])
+        combo = ttk.Combobox(bar, textvariable=self.opt, width=44, font=self.ui,
+                             values=option_labels())
+        combo.pack(side="left", padx=8)
+        combo.bind("<<ComboboxSelected>>", lambda e: self.compile())
+        combo.bind("<Return>", lambda e: self.compile())
+        tk.Label(bar, text="or type flags: cp,cf", bg=BG, fg=MUTED, font=self.ui).pack(side="left")
+        self.run_btn = flat_button(bar, "\u25B6  Compile & Run   F5", self.compile, self.ui_bold, primary=True)
+        self.run_btn.pack(side="right")
+        self.show_comments = tk.BooleanVar(value=True)
+        tk.Checkbutton(bar, text="asm comments", variable=self.show_comments, bg=BG, fg=TEXT,
+                       activebackground=BG, font=self.ui, command=self.render_asm,
+                       highlightthickness=0).pack(side="right", padx=14)
+
+    def build_cards(self):
+        row = tk.Frame(self.root, bg=BG, padx=10)
+        row.pack(side="top", fill="x")
+        specs = [("base", "Baseline instructions"), ("opt", "Optimized instructions"),
+                 ("red", "Reduction"), ("exec", "Executed instructions"),
+                 ("mem", "lw + sw executed"), ("match", "Program output")]
+        self.cards = {}
+        for i, (key, caption) in enumerate(specs):
+            card = Card(row, caption, self.ui, self.big)
+            card.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
+            row.columnconfigure(i, weight=1, uniform="cards")
+            self.cards[key] = card
+
+    def build_body(self):
+        outer = self.outer = ttk.PanedWindow(self.root, orient="vertical")
+        outer.pack(fill="both", expand=True, padx=10, pady=(10, 10))
+
+        top = ttk.PanedWindow(outer, orient="horizontal")
+        f, body, _ = section(top, "Source program", self.ui_bold)
+        self.source = CodeView(body, self.mono, language="source")
+        self.source.pack(fill="both", expand=True)
+        top.add(f, weight=4)
+        f, body, self.base_head = section(top, "Baseline  (--opt none)", self.ui_bold)
+        self.base_asm = CodeView(body, self.mono, readonly=True)
+        self.base_asm.pack(fill="both", expand=True)
+        top.add(f, weight=3)
+        f, body, self.opt_head = section(top, "Optimized", self.ui_bold)
+        self.opt_asm = CodeView(body, self.mono, readonly=True)
+        self.opt_asm.pack(fill="both", expand=True)
+        top.add(f, weight=3)
+        outer.add(top, weight=3)
+
+        bottom = self.bottom = ttk.PanedWindow(outer, orient="horizontal")
+        f, body, _ = section(bottom, "Program output  (simulated)", self.ui_bold)
+        body.columnconfigure(0, weight=1, uniform="out")
+        body.columnconfigure(1, weight=1, uniform="out")
+        body.rowconfigure(1, weight=1)
+        for col, (title, attr) in enumerate((("Baseline", "base_out"), ("Optimized", "opt_out"))):
+            tk.Label(body, text=title, bg=PANEL, fg=MUTED, font=self.ui, anchor="w",
+                     padx=8).grid(row=0, column=col, sticky="ew", pady=(4, 0))
+            view = CodeView(body, self.mono, readonly=True, language="output")
+            view.grid(row=1, column=col, sticky="nsew", padx=4, pady=4)
+            setattr(self, attr, view)
+        bottom.add(f, weight=1)
+
+        f, body, self.metrics_head = section(bottom, "Optimization metrics", self.ui_bold)
+        self.error_box = tk.Label(body, text="", bg=RED_BG, fg=RED, font=self.ui_bold,
+                                  justify="left", anchor="nw", padx=12, pady=10, wraplength=520)
+        self.tree = ttk.Treeview(body, columns=("value",), show="tree headings", height=6)
+        self.tree.heading("#0", text="Pass / metric", anchor="w")
+        self.tree.heading("value", text="Value", anchor="e")
+        self.tree.column("#0", width=280, stretch=True)
+        self.tree.column("value", width=90, anchor="e", stretch=False)
+        self.tree.tag_configure("pass", font=self.ui_bold, background="#f8fafc")
+        self.tree.tag_configure("zero", foreground="#9aa3af")
+        self.tree.pack(fill="both", expand=True, padx=4, pady=4)
+        bottom.add(f, weight=1)
+        outer.add(bottom, weight=2)
+        self.root.after(80, self.place_sashes)
+
+    def place_sashes(self):
+        """Initial split: code gets ~62% of the height, output/metrics share the rest."""
+        self.root.update_idletasks()
+        self.outer.sashpos(0, int(self.outer.winfo_height() * 0.62))
+        self.bottom.sashpos(0, int(self.bottom.winfo_width() * 0.5))
+
+    # ------------------------------------------------------------- files
+    def load(self):
+        path = filedialog.askopenfilename(
+            title="Open program", initialdir=os.path.join(ROOT, "tests"),
+            filetypes=[("MiniC programs", "*.txt"), ("All files", "*.*")])
+        if path:
+            self.open_path(path)
+
+    def open_path(self, path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.source.set(f.read())
+        except OSError as e:
+            messagebox.showerror("Open", f"Cannot read {path}:\n{e.strerror}")
+            return
+        self.path = path
+        self.file_label.configure(text=os.path.basename(path))
+        self.root.title(f"MiniC -> MIPS32 Compiler  -  {os.path.basename(path)}")
+        self.set_status(f"Loaded {path}  -  press F5 to compile & run")
+
+    def save(self):
+        if self.last is None:
+            messagebox.showinfo("Save .asm", "Compile the program first (F5).")
+            return
+        stem = os.path.splitext(os.path.basename(self.path or "program.txt"))[0]
+        flags = self.last["flags"]
+        suffix = "_" + "-".join(flags) if flags else ""
+        out_dir = os.path.join(ROOT, "tests", "outputs")
+        path = filedialog.asksaveasfilename(
+            title="Save optimized assembly", defaultextension=".asm",
+            initialdir=out_dir if os.path.isdir(out_dir) else ROOT,
+            initialfile=f"{stem}_output{suffix}.asm",
+            filetypes=[("MIPS assembly", "*.asm"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.last["opt_asm"])          # always the full file, comments included
+        except OSError as e:
+            messagebox.showerror("Save .asm", f"Cannot write {path}:\n{e.strerror}")
+            return
+        self.set_status(f"Saved {path}")
+
+    def set_status(self, text, colour="#cbd5e1"):
+        self.status.configure(text=text, fg=colour)
+
+    # ----------------------------------------------------------- compile
+    def compile(self):
+        try:
+            flags = parse_selection(self.opt.get())
+        except ValueError as e:
+            messagebox.showerror("Optimization", str(e))
+            return
+        source = self.source.get()
+        self.source.text.tag_remove("error", "1.0", "end")
+        self.run_btn.configure(state="disabled", text="\u23F3  Running...")
+        self.set_status("Compiling and running...")
+
+        def work():
+            try:
+                self.results.put(("ok", compile_and_run(source, flags)))
+            except CompileError as e:
+                self.results.put(("error", e))
+            except Exception as e:   # a compiler bug: show it rather than hang the UI
+                self.results.put(("crash", e))
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(50, self.poll)
+
+    def poll(self):
+        try:
+            kind, payload = self.results.get_nowait()
+        except queue.Empty:
+            self.root.after(50, self.poll)
+            return
+        self.run_btn.configure(state="normal", text="\u25B6  Compile & Run   F5", bg=ACCENT)
+        if kind == "ok":
+            self.show_result(payload)
+        else:
+            self.show_error(kind, payload)
+
+    def render_asm(self):
+        if self.last is None:
+            return
+        keep = self.show_comments.get()
+        for view, key in ((self.base_asm, "base_asm"), (self.opt_asm, "opt_asm")):
+            view.set(self.last[key] if keep else strip_comments(self.last[key]))
+
+    def show_error(self, kind, e):
+        self.last = None
+        for view in (self.base_asm, self.opt_asm, self.base_out, self.opt_out):
+            view.set("")
+        self.base_head.configure(text="Baseline  (--opt none)")
+        self.opt_head.configure(text="Optimized")
+        for key in ("base", "opt", "red", "exec", "mem"):
+            self.cards[key].show("-")
+        self.cards["match"].show("\u2718 Error", "did not compile", fg=RED, bg=RED_BG)
+        if kind == "error":
+            text = f"{e.kind} error  -  line {e.line}\n\n{e.message}"
+            self.source.text.tag_add("error", f"{e.line}.0", f"{e.line}.end+1c")
+            self.source.text.see(f"{e.line}.0")
+            self.set_status(str(e), "#fca5a5")
+        else:
+            text = f"Internal compiler error\n\n{type(e).__name__}: {e}"
+            self.set_status("Internal compiler error", "#fca5a5")
+        self.metrics_head.configure(text="Error")
+        self.tree.pack_forget()
+        self.error_box.configure(text=text)
+        self.error_box.pack(fill="both", expand=True, padx=4, pady=4)
+
+    def show_result(self, r):
+        self.last = r
+        label = ",".join(r["flags"]) if r["flags"] else "none"
+        self.render_asm()
+        base, opt = r["base_lines"], r["opt_lines"]
+        self.base_head.configure(text=f"Baseline  (--opt none)  -  {base} instructions")
+        self.opt_head.configure(text=f"Optimized  (--opt {label})  -  {opt} instructions")
+
+        for view, sim, err in ((self.base_out, r["base_sim"], r["base_err"]),
+                               (self.opt_out, r["opt_sim"], r["opt_err"])):
+            if sim is not None:
+                view.set(sim.output or "(no output)")
+            else:
+                view.set(f"Simulation error:\n{err}", "err")
+
+        bs, os_ = r["base_sim"], r["opt_sim"]
+        same = bs is not None and os_ is not None and bs.output == os_.output
+        reduction = (base - opt) / base * 100 if base else 0.0
+
+        def pair(get):
+            if bs is None or os_ is None:
+                return "-", " "
+            b, o = get(bs), get(os_)
+            change = (o - b) / b * 100 if b else 0.0
+            return str(o), f"baseline {b}  ({change:+.1f}%)" if change else f"baseline {b}  (same)"
+
+        self.cards["base"].show(str(base), "lines in .asm")
+        n = len(r["flags"])
+        self.cards["opt"].show(str(opt), "--opt none" if n == 0 else
+                               f"--opt {label}" if n == 1 else f"{n} passes combined")
+        self.cards["red"].show(f"{reduction:.2f}%", f"{base - opt} lines removed",
+                               fg=GREEN if reduction > 0 else (RED if reduction < 0 else TEXT))
+        self.cards["exec"].show(*pair(lambda s: s.executed))
+        self.cards["mem"].show(*pair(lambda s: s.loads + s.stores))
+        if same:
+            self.cards["match"].show("\u2714 Match", "outputs are identical", fg=GREEN, bg=GREEN_BG)
+        else:
+            self.cards["match"].show("\u2718 Mismatch!", "outputs differ", fg=RED, bg=RED_BG)
+
+        self.error_box.pack_forget()
+        self.tree.pack(fill="both", expand=True, padx=4, pady=4)
+        self.metrics_head.configure(text=f"Optimization metrics  -  --opt {label}")
+        self.tree.delete(*self.tree.get_children())
+        if not r["passes"]:
+            self.tree.insert("", "end", text="No optimization selected (baseline only)")
+        for p in r["passes"]:
+            parent = self.tree.insert("", "end", text=f"{p.flag}  -  {p.title}", open=True,
+                                      tags=("pass",))
+            for key, value in p.metrics.items():
+                self.tree.insert(parent, "end", text=f"    {key}", values=(value,),
+                                 tags=("zero",) if not value else ())
+        if bs is not None and os_ is not None:
+            parent = self.tree.insert("", "end", text="simulator  -  dynamic counts",
+                                      open=True, tags=("pass",))
+            for name, get in (("executed (baseline)", lambda s: s.executed),
+                              ("executed (optimized)", lambda s: s.executed),
+                              ("basic ~MARS ic (baseline)", lambda s: s.basic),
+                              ("basic ~MARS ic (optimized)", lambda s: s.basic)):
+                sim = bs if "baseline" in name else os_
+                self.tree.insert(parent, "end", text=f"    {name}", values=(get(sim),))
+
+        self.set_status(f"Done  -  {base} \u2192 {opt} instructions ({reduction:.2f}% reduction)"
+                        + ("" if same else "   -   OUTPUTS DIFFER"),
+                        "#cbd5e1" if same else "#fca5a5")
+
+
+def main():
+    root = tk.Tk()
+    CompilerGUI(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
