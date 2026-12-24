@@ -1,0 +1,37 @@
+// sample4: one-level function calls, parameters, return values
+// targets: uce (code after return), isel (constant arguments / compares)
+int max(int p, int q) {
+    if (p > q) {
+        return p;
+    }
+    return q;
+    print(999);          // unreachable
+}
+
+int sum_to(int n) {
+    int s = 0;
+    int k;
+    for (k = 1; k <= n; k = k + 1) {
+        s = s + k;
+    }
+    return s;
+    s = 0;               // unreachable
+}
+
+int scale(int v, int f, int off) {
+    int t[3];
+    t[0] = v * f;
+    t[1] = t[0] + off;
+    t[2] = 0;
+    print(t[1]);
+    return t[1] + t[2];
+}
+
+int r;
+r = max(4, 9);
+print(r);
+print(sum_to(10));
+print(1 + max(r, 2) * 2);
+scale(3, 5, 1);
+r = scale(r, 2, 0) - sum_to(3);
+print(r);
