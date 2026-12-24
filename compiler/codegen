@@ -1,0 +1,354 @@
+"""Naive baseline MIPS32 code generator (MARS dialect).
+
+Baseline rules -- kept deliberately simple so every optimization has room to
+show a gain:
+  * every variable lives in memory (.data); each statement loads its operands,
+    computes into temporary registers and stores the result back;
+  * every constant is materialised with `li`;
+  * conditions branch to a "true" label and then jump to a "false" label;
+  * temporaries ($t0-$t9, then $s0-$s7) are handed out lowest-free-first and
+    released as soon as an expression no longer needs them.
+
+Memory layout:
+  main-program variable  x        -> label  g_x
+  variable x of the k-th function -> label  f<k>_x   (static storage)
+  function f                      -> label  fn_f
+Calls pass up to 4 arguments in $a0-$a3 and return in $v0. Functions never call
+other functions, so $ra needs no saving; the caller saves its live temporaries
+on the stack around `jal`.
+
+Code-generator optimizations (sr, isel) plug in by wrapping the hook methods
+`gen_binop`, `gen_cond`, `gen_print`, `gen_store_var`, `gen_array_access` and
+`gen_array_assign` on a CodeGen instance.
+"""
+
+from ast_nodes import (ArrayAccess, ArrayAssign, ArrayDecl, Assign, BinOp, Const,
+                       ExprStmt, For, FuncCall, If, Print, Return, Ternary, Var,
+                       VarDecl, While)
+from errors import CompileError
+
+TEMP_REGS = [f"$t{i}" for i in range(10)] + [f"$s{i}" for i in range(8)]
+ARG_REGS = ["$a0", "$a1", "$a2", "$a3"]
+ARITH_INSTR = {"+": "add", "-": "sub", "*": "mul"}
+BRANCH_INSTR = {"<": "blt", ">": "bgt", "<=": "ble", ">=": "bge", "==": "beq", "!=": "bne"}
+
+
+def show(e):
+    """Short source-like text for an expression (used in asm comments)."""
+    if isinstance(e, Const):
+        return str(e.value)
+    if isinstance(e, Var):
+        return e.name
+    if isinstance(e, ArrayAccess):
+        return f"{e.name}[{show(e.index)}]"
+    if isinstance(e, BinOp):
+        return f"({show(e.left)} {e.op} {show(e.right)})"
+    if isinstance(e, Ternary):
+        return f"({show(e.cond)} ? {show(e.then_expr)} : {show(e.else_expr)})"
+    if isinstance(e, FuncCall):
+        return f"{e.name}({', '.join(show(a) for a in e.args)})"
+    return "?"
+
+
+def show_top(e):
+    """Like show(), without the outermost parentheses."""
+    text = show(e)
+    return text[1:-1] if isinstance(e, (BinOp, Ternary)) else text
+
+
+def show_stmt(s):
+    show = show_top
+    if isinstance(s, VarDecl):
+        return f"int {s.name}" + (f" = {show(s.init)}" if s.init is not None else "")
+    if isinstance(s, Assign):
+        return f"{s.name} = {show(s.value)}"
+    if isinstance(s, ArrayAssign):
+        return f"{s.name}[{show(s.index)}] = {show(s.value)}"
+    if isinstance(s, Print):
+        return f"print({show(s.value)})"
+    if isinstance(s, Return):
+        return f"return {show(s.value)}"
+    if isinstance(s, ExprStmt):
+        return show(s.expr)
+    if isinstance(s, If):
+        return f"if {show(s.cond)}"
+    if isinstance(s, While):
+        return f"while {show(s.cond)}"
+    if isinstance(s, For):
+        return f"for (...; {show(s.cond)}; ...)"
+    return type(s).__name__
+
+
+class CodeGen:
+    def __init__(self):
+        self.out = []
+        self.data = []
+        self.free = list(TEMP_REGS)
+        self.in_use = []
+        self.counter = 0
+        self.prefix = "g_"          # label prefix of the current scope
+        self.arrays = set()
+
+    # ------------------------------------------------------------- emitting
+    def emit(self, op, *args):
+        self.out.append(f"    {op:<6}{', '.join(args)}".rstrip())
+
+    def label(self, name):
+        self.out.append(f"{name}:")
+
+    def comment(self, text):
+        self.out.append(f"    # {text}")
+
+    def new_id(self):
+        self.counter += 1
+        return self.counter
+
+    def addr(self, name):
+        return self.prefix + name
+
+    # ------------------------------------------------------------ registers
+    def alloc(self, line=0):
+        if not self.free:
+            raise CompileError("Semantic", "expression too complex: ran out of temporary registers", line)
+        self.free.sort(key=TEMP_REGS.index)
+        reg = self.free.pop(0)
+        self.in_use.append(reg)
+        return reg
+
+    def release(self, *regs):
+        for r in regs:
+            if r in self.in_use:
+                self.in_use.remove(r)
+                self.free.append(r)
+
+    # ------------------------------------------------------------ top level
+    def generate(self, program):
+        self.declare_scope(program.body, [], "g_")
+        for k, fn in enumerate(program.functions, 1):
+            self.declare_scope(fn.body, fn.params, f"f{k}_")
+
+        self.out.append(".text")
+        self.out.append(".globl main")
+        self.label("main")
+        self.prefix = "g_"
+        self.gen_block(program.body)
+        self.comment("exit")
+        self.emit("li", "$v0", "10")
+        self.emit("syscall")
+
+        for k, fn in enumerate(program.functions, 1):
+            self.prefix = f"f{k}_"
+            self.out.append("")
+            self.out.append(f"# ---- function {fn.name}({', '.join(fn.params)})")
+            self.label(f"fn_{fn.name}")
+            for i, p in enumerate(fn.params):
+                self.emit("sw", ARG_REGS[i], self.addr(p))
+            self.gen_block(fn.body)
+            self.comment("implicit return 0")
+            self.emit("li", "$v0", "0")
+            self.emit("jr", "$ra")
+
+        header = ["# Generated by the MiniC -> MIPS32 compiler (MARS)", ".data"]
+        return "\n".join(header + self.data + [""] + self.out) + "\n"
+
+    def declare_scope(self, body, params, prefix):
+        """Reserve .data storage for every variable of one scope."""
+        scalars, arrays = list(params), []
+
+        def walk(stmts):
+            for s in stmts:
+                if isinstance(s, For):
+                    walk([s.init] if s.init else [])
+                    walk(s.body)
+                elif isinstance(s, VarDecl):
+                    scalars.append(s.name)
+                elif isinstance(s, ArrayDecl):
+                    arrays.append((s.name, s.size))
+                elif isinstance(s, If):
+                    walk(s.then_body)
+                    walk(s.else_body)
+                elif isinstance(s, While):
+                    walk(s.body)
+        walk(body)
+        for name in scalars:
+            self.data.append(f"{prefix}{name}: .word 0")
+        for name, size in arrays:
+            self.data.append(f"{prefix}{name}: .space {size * 4}")
+
+    # ------------------------------------------------------------ statements
+    def gen_block(self, stmts):
+        for s in stmts:
+            self.gen_stmt(s)
+
+    def gen_stmt(self, s):
+        if not isinstance(s, ArrayDecl) and not (isinstance(s, VarDecl) and s.init is None):
+            self.comment(f"line {s.line}: {show_stmt(s)}")
+        if isinstance(s, VarDecl):
+            if s.init is not None:
+                self.gen_store_var(s.name, s.init)
+        elif isinstance(s, ArrayDecl):
+            pass                                   # storage is in .data
+        elif isinstance(s, Assign):
+            self.gen_store_var(s.name, s.value)
+        elif isinstance(s, ArrayAssign):
+            self.gen_array_assign(s)
+        elif isinstance(s, Print):
+            self.gen_print(s)
+        elif isinstance(s, ExprStmt):
+            self.release(self.gen_expr(s.expr))
+        elif isinstance(s, Return):
+            r = self.gen_expr(s.value)
+            self.emit("move", "$v0", r)
+            self.release(r)
+            self.emit("jr", "$ra")
+        elif isinstance(s, If):
+            n = self.new_id()
+            then_l, else_l, end_l = f"if{n}_then", f"if{n}_else", f"if{n}_end"
+            self.gen_cond(s.cond, then_l, else_l)
+            self.label(then_l)
+            self.gen_block(s.then_body)
+            self.emit("j", end_l)
+            self.label(else_l)
+            self.gen_block(s.else_body)
+            self.label(end_l)
+        elif isinstance(s, While):
+            n = self.new_id()
+            top, body, end = f"while{n}_top", f"while{n}_body", f"while{n}_end"
+            self.label(top)
+            self.gen_cond(s.cond, body, end)
+            self.label(body)
+            self.gen_block(s.body)
+            self.emit("j", top)
+            self.label(end)
+        elif isinstance(s, For):
+            n = self.new_id()
+            top, body, end = f"for{n}_top", f"for{n}_body", f"for{n}_end"
+            if s.init is not None:
+                self.gen_stmt(s.init)
+            self.label(top)
+            self.gen_cond(s.cond, body, end)
+            self.label(body)
+            self.gen_block(s.body)
+            if s.update is not None:
+                self.gen_stmt(s.update)
+            self.emit("j", top)
+            self.label(end)
+        else:  # pragma: no cover
+            raise CompileError("Semantic", f"cannot generate {type(s).__name__}", s.line)
+
+    # hook ----------------------------------------------------------------
+    def gen_store_var(self, name, value):
+        r = self.gen_expr(value)
+        self.emit("sw", r, self.addr(name))
+        self.release(r)
+
+    # hook ----------------------------------------------------------------
+    def gen_array_assign(self, s):
+        base = self.array_address(s.name, s.index)
+        r = self.gen_expr(s.value)
+        self.emit("sw", r, f"0({base})")
+        self.release(r, base)
+
+    # hook ----------------------------------------------------------------
+    def gen_print(self, s):
+        r = self.gen_expr(s.value)
+        self.emit("move", "$a0", r)
+        self.release(r)
+        self.emit("li", "$v0", "1")
+        self.emit("syscall")
+        self.emit("li", "$a0", "10")
+        self.emit("li", "$v0", "11")
+        self.emit("syscall")
+
+    # hook ----------------------------------------------------------------
+    def gen_cond(self, cond, true_label, false_label):
+        """Branch to true_label if `cond` holds, else jump to false_label."""
+        a = self.gen_expr(cond.left)
+        b = self.gen_expr(cond.right)
+        self.emit(BRANCH_INSTR[cond.op], a, b, true_label)
+        self.release(a, b)
+        self.emit("j", false_label)
+
+    # ----------------------------------------------------------- expressions
+    def gen_expr(self, e):
+        """Generate code for `e`; return the register holding its value."""
+        if isinstance(e, Const):
+            r = self.alloc(e.line)
+            self.emit("li", r, str(e.value))
+            return r
+        if isinstance(e, Var):
+            r = self.alloc(e.line)
+            self.emit("lw", r, self.addr(e.name))
+            return r
+        if isinstance(e, ArrayAccess):
+            return self.gen_array_access(e)
+        if isinstance(e, BinOp):
+            return self.gen_binop(e)
+        if isinstance(e, Ternary):
+            return self.gen_ternary(e)
+        if isinstance(e, FuncCall):
+            return self.gen_call(e)
+        raise CompileError("Semantic", f"cannot generate {type(e).__name__}", e.line)
+
+    # hook ----------------------------------------------------------------
+    def gen_binop(self, e):
+        a = self.gen_expr(e.left)
+        b = self.gen_expr(e.right)
+        r = self.alloc(e.line)
+        self.emit(ARITH_INSTR[e.op], r, a, b)
+        self.release(a, b)
+        return r
+
+    def array_address(self, name, index):
+        """Register holding the address of name[index]."""
+        i = self.gen_expr(index)
+        self.emit("sll", i, i, "2")
+        base = self.alloc(index.line)
+        self.emit("la", base, self.addr(name))
+        self.emit("add", base, base, i)
+        self.release(i)
+        return base
+
+    # hook ----------------------------------------------------------------
+    def gen_array_access(self, e):
+        base = self.array_address(e.name, e.index)
+        r = self.alloc(e.line)
+        self.emit("lw", r, f"0({base})")
+        self.release(base)
+        return r
+
+    def gen_ternary(self, e):
+        n = self.new_id()
+        then_l, else_l, end_l = f"tern{n}_then", f"tern{n}_else", f"tern{n}_end"
+        result = self.alloc(e.line)
+        self.gen_cond(e.cond, then_l, else_l)
+        self.label(then_l)
+        r = self.gen_expr(e.then_expr)
+        self.emit("move", result, r)
+        self.release(r)
+        self.emit("j", end_l)
+        self.label(else_l)
+        r = self.gen_expr(e.else_expr)
+        self.emit("move", result, r)
+        self.release(r)
+        self.label(end_l)
+        return result
+
+    def gen_call(self, e):
+        saved = list(self.in_use)                # caller-saved temporaries
+        if saved:
+            self.emit("addi", "$sp", "$sp", str(-4 * len(saved)))
+            for k, reg in enumerate(saved):
+                self.emit("sw", reg, f"{4 * k}($sp)")
+        arg_regs = [self.gen_expr(a) for a in e.args]
+        for k, reg in enumerate(arg_regs):
+            self.emit("move", ARG_REGS[k], reg)
+        self.release(*arg_regs)
+        self.emit("jal", f"fn_{e.name}")
+        if saved:
+            for k, reg in enumerate(saved):
+                self.emit("lw", reg, f"{4 * k}($sp)")
+            self.emit("addi", "$sp", "$sp", str(4 * len(saved)))
+        r = self.alloc(e.line)
+        self.emit("move", r, "$v0")
+        return r
