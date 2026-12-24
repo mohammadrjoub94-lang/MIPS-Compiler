@@ -1,0 +1,29 @@
+// sample2: all six comparisons, if / else / else-if chains
+// targets: jump (jumps to jumps from nested if-else), isel (compares with constants)
+int a = 7;
+int b = 3;
+int i;
+int grade;
+if (a < b) { print(1); } else { print(0); }
+if (a > b) { print(1); } else { print(0); }
+if (a <= 7) { print(1); } else { print(0); }
+if (b >= 4) { print(1); } else { print(0); }
+if (a == b + 4) { print(1); } else { print(0); }
+if (a != 0) { print(1); } else { print(0); }
+for (i = 0; i < 4; i = i + 1) {
+    int score = i * 30;
+    if (score >= 90) {
+        grade = 4;
+    } else if (score >= 60) {
+        if (score > 70) {
+            grade = 3;
+        } else {
+            grade = 2;
+        }
+    } else if (score > 0) {
+        grade = 1;
+    } else {
+        grade = 0;
+    }
+    print(grade);
+}
