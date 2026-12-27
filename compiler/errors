@@ -1,0 +1,11 @@
+"""Shared error type for every compiler stage."""
+
+
+class CompileError(Exception):
+    """A lexical, syntax or semantic error tied to a source line."""
+
+    def __init__(self, kind, message, line):
+        self.kind = kind          # "Lexical", "Syntax" or "Semantic"
+        self.message = message
+        self.line = line
+        super().__init__(f"{kind} error at line {line}: {message}")
