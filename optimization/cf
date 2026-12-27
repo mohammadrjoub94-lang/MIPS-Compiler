@@ -1,0 +1,41 @@
+"""Constant folding (AST).
+
+Evaluates, at compile time, every arithmetic expression whose operands are all
+constants, e.g. `x = 4 * 5 + 2;` -> `x = 22;`. Results wrap to 32 bits exactly
+like the MIPS `mul`/`add` results would. A ternary whose comparison has two
+constant operands is replaced by the branch that would be taken.
+
+Safety: folding only replaces a computation by its value; nothing that is
+evaluated at run time (variables, array reads, calls) is touched.
+"""
+
+from ast_nodes import ARITH_OPS, BinOp, Const, Ternary
+from optimizations.ast_utils import eval_cond, is_const_cond, map_all_exprs, map_expr, scopes, wrap32
+from optimizations.base import OptimizationPass
+
+OPS = {"+": lambda a, b: a + b, "-": lambda a, b: a - b, "*": lambda a, b: a * b}
+
+
+class ConstantFolding(OptimizationPass):
+    flag = "cf"
+    title = "Constant folding"
+    stage = "ast"
+
+    def __init__(self):
+        super().__init__()
+        self.metrics = {"expressions_folded": 0, "ternaries_resolved": 0}
+
+    def fold(self, e):
+        if (isinstance(e, BinOp) and e.op in ARITH_OPS
+                and isinstance(e.left, Const) and isinstance(e.right, Const)):
+            self.count("expressions_folded")
+            return Const(wrap32(OPS[e.op](e.left.value, e.right.value)), e.line)
+        if isinstance(e, Ternary) and is_const_cond(e.cond):
+            self.count("ternaries_resolved")
+            return e.then_expr if eval_cond(e.cond) else e.else_expr
+        return e
+
+    def run(self, program):
+        for body in scopes(program):
+            map_all_exprs(body, lambda e: map_expr(e, self.fold))
+        return program
