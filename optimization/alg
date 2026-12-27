@@ -1,0 +1,68 @@
+"""Algebraic simplification (AST).
+
+Applies arithmetic identities that remove useless work:
+
+    x + 0 = x    0 + x = x    x - 0 = x
+    x * 1 = x    1 * x = x
+    x * 0 = 0    0 * x = 0    (only if x contains no function call)
+    x - x = 0                 (only if x contains no function call)
+
+Safety: each rewrite yields the same value for every x; identities that would
+drop an expression are applied only when that expression has no side effects
+(a call may print).
+"""
+
+from ast_nodes import BinOp, Const, has_call
+from optimizations.ast_utils import map_all_exprs, map_expr, same_expr, scopes
+from optimizations.base import OptimizationPass
+
+
+def is_const(e, v):
+    return isinstance(e, Const) and e.value == v
+
+
+class AlgebraicSimplification(OptimizationPass):
+    flag = "alg"
+    title = "Algebraic simplification"
+    stage = "ast"
+
+    def __init__(self):
+        super().__init__()
+        self.metrics = {"x+0": 0, "x-0": 0, "x*1": 0, "x*0": 0, "x-x": 0}
+
+    def simplify(self, e):
+        if not isinstance(e, BinOp):
+            return e
+        l, r = e.left, e.right
+        if isinstance(l, Const) and isinstance(r, Const):
+            return e                               # all-constant: that is cf's job
+        if e.op == "+":
+            if is_const(r, 0):
+                self.count("x+0")
+                return l
+            if is_const(l, 0):
+                self.count("x+0")
+                return r
+        elif e.op == "-":
+            if is_const(r, 0):
+                self.count("x-0")
+                return l
+            if same_expr(l, r) and not has_call(l):
+                self.count("x-x")
+                return Const(0, e.line)
+        elif e.op == "*":
+            if is_const(r, 1):
+                self.count("x*1")
+                return l
+            if is_const(l, 1):
+                self.count("x*1")
+                return r
+            if (is_const(r, 0) and not has_call(l)) or (is_const(l, 0) and not has_call(r)):
+                self.count("x*0")
+                return Const(0, e.line)
+        return e
+
+    def run(self, program):
+        for body in scopes(program):
+            map_all_exprs(body, lambda e: map_expr(e, self.simplify))
+        return program
