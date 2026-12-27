@@ -1,0 +1,145 @@
+"""Helpers shared by the AST-level passes."""
+
+from ast_nodes import (ArrayAccess, ArrayAssign, ArrayDecl, Assign, BinOp, Const,
+                       ExprStmt, For, FuncCall, If, Print, Return, Ternary, Var,
+                       VarDecl, While)
+
+WRAP = 2**32
+
+
+def wrap32(v):
+    """Two's-complement 32-bit wrap-around, as MIPS registers behave."""
+    return (v + 2**31) % WRAP - 2**31
+
+
+def scopes(program):
+    """Yield the statement list of the main program and of each function."""
+    yield program.body
+    for fn in program.functions:
+        yield fn.body
+
+
+def map_expr(e, fn):
+    """Rebuild `e` bottom-up, applying `fn` to every node (children first)."""
+    if isinstance(e, BinOp):
+        e = BinOp(e.op, map_expr(e.left, fn), map_expr(e.right, fn), e.line)
+    elif isinstance(e, Ternary):
+        e = Ternary(map_expr(e.cond, fn), map_expr(e.then_expr, fn),
+                    map_expr(e.else_expr, fn), e.line)
+    elif isinstance(e, ArrayAccess):
+        e = ArrayAccess(e.name, map_expr(e.index, fn), e.line)
+    elif isinstance(e, FuncCall):
+        e = FuncCall(e.name, [map_expr(a, fn) for a in e.args], e.line)
+    return fn(e)
+
+
+def map_stmt_exprs(s, fn):
+    """Apply `fn` (an expr -> expr function) to the expressions a single
+    statement evaluates itself. Nested bodies are NOT visited."""
+    if isinstance(s, VarDecl) and s.init is not None:
+        s.init = fn(s.init)
+    elif isinstance(s, (Assign, Print, Return)):
+        s.value = fn(s.value)
+    elif isinstance(s, ArrayAssign):
+        s.index = fn(s.index)
+        s.value = fn(s.value)
+    elif isinstance(s, ExprStmt):
+        s.expr = fn(s.expr)
+    elif isinstance(s, (If, While, For)):
+        s.cond = fn(s.cond)
+
+
+def map_all_exprs(stmts, fn):
+    """Apply `fn` to every expression in a statement list, recursively."""
+    for s in stmts:
+        map_stmt_exprs(s, fn)
+        if isinstance(s, If):
+            map_all_exprs(s.then_body, fn)
+            map_all_exprs(s.else_body, fn)
+        elif isinstance(s, While):
+            map_all_exprs(s.body, fn)
+        elif isinstance(s, For):
+            map_all_exprs([x for x in (s.init, s.update) if x is not None], fn)
+            map_all_exprs(s.body, fn)
+
+
+def expr_reads(e, out=None):
+    """Set of variable/array names read while evaluating `e`."""
+    out = set() if out is None else out
+    if isinstance(e, Var):
+        out.add(e.name)
+    elif isinstance(e, ArrayAccess):
+        out.add(e.name)
+        expr_reads(e.index, out)
+    elif isinstance(e, BinOp):
+        expr_reads(e.left, out)
+        expr_reads(e.right, out)
+    elif isinstance(e, Ternary):
+        expr_reads(e.cond, out)
+        expr_reads(e.then_expr, out)
+        expr_reads(e.else_expr, out)
+    elif isinstance(e, FuncCall):
+        for a in e.args:
+            expr_reads(a, out)
+    return out
+
+
+def stmt_reads(s):
+    """Names read by a simple statement itself (not nested bodies)."""
+    reads = set()
+    map_stmt_exprs(s, lambda e: (expr_reads(e, reads), e)[1])
+    return reads
+
+
+def is_const_cond(c):
+    return isinstance(c, BinOp) and isinstance(c.left, Const) and isinstance(c.right, Const)
+
+
+def eval_cond(c):
+    a, b = c.left.value, c.right.value
+    return {"<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b,
+            "==": a == b, "!=": a != b}[c.op]
+
+
+def same_expr(a, b):
+    """Structural equality that ignores line numbers."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Const):
+        return a.value == b.value
+    if isinstance(a, Var):
+        return a.name == b.name
+    if isinstance(a, ArrayAccess):
+        return a.name == b.name and same_expr(a.index, b.index)
+    if isinstance(a, BinOp):
+        return a.op == b.op and same_expr(a.left, b.left) and same_expr(a.right, b.right)
+    return False  # ternaries and calls are never treated as equal
+
+
+def declarations_in(stmts):
+    """Bare declarations found anywhere in `stmts` (kept when code is deleted,
+    because scopes are flat and later code may still use the names)."""
+    out = []
+    for s in stmts:
+        if isinstance(s, VarDecl):
+            out.append(VarDecl(s.name, None, s.line))
+        elif isinstance(s, ArrayDecl):
+            out.append(s)
+        elif isinstance(s, If):
+            out += declarations_in(s.then_body) + declarations_in(s.else_body)
+        elif isinstance(s, While):
+            out += declarations_in(s.body)
+        elif isinstance(s, For):
+            out += declarations_in([s.init] if s.init else []) + declarations_in(s.body)
+    return out
+
+
+def count_stmts(stmts):
+    n = 0
+    for s in stmts:
+        n += 1
+        if isinstance(s, If):
+            n += count_stmts(s.then_body) + count_stmts(s.else_body)
+        elif isinstance(s, (While, For)):
+            n += count_stmts(s.body)
+    return n
