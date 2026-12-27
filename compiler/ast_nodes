@@ -1,0 +1,188 @@
+"""AST node definitions.
+
+Every node carries the source `line` it came from so later stages can report
+errors precisely. Statement lists are plain Python lists.
+
+Expressions : Const, Var, ArrayAccess, BinOp, Ternary, FuncCall
+Statements  : VarDecl, ArrayDecl, Assign, ArrayAssign, If, While, For,
+              Return, Print, ExprStmt
+Top level   : Program, FunctionDef
+"""
+
+from dataclasses import dataclass, field
+from typing import List, Optional, Union
+
+ARITH_OPS = {"+", "-", "*"}
+REL_OPS = {"<", ">", "<=", ">=", "==", "!="}
+
+
+# ---------------------------------------------------------------- expressions
+@dataclass
+class Const:
+    value: int
+    line: int = 0
+
+
+@dataclass
+class Var:
+    name: str
+    line: int = 0
+
+
+@dataclass
+class ArrayAccess:
+    name: str
+    index: "Expr"
+    line: int = 0
+
+
+@dataclass
+class BinOp:
+    op: str          # one of ARITH_OPS (value) or REL_OPS (conditions only)
+    left: "Expr"
+    right: "Expr"
+    line: int = 0
+
+
+@dataclass
+class Ternary:
+    cond: BinOp      # always a comparison
+    then_expr: "Expr"
+    else_expr: "Expr"
+    line: int = 0
+
+
+@dataclass
+class FuncCall:
+    name: str
+    args: List["Expr"]
+    line: int = 0
+
+
+Expr = Union[Const, Var, ArrayAccess, BinOp, Ternary, FuncCall]
+
+
+# ----------------------------------------------------------------- statements
+@dataclass
+class VarDecl:
+    name: str
+    init: Optional[Expr] = None
+    line: int = 0
+
+
+@dataclass
+class ArrayDecl:
+    name: str
+    size: int
+    line: int = 0
+
+
+@dataclass
+class Assign:
+    name: str
+    value: Expr
+    line: int = 0
+
+
+@dataclass
+class ArrayAssign:
+    name: str
+    index: Expr
+    value: Expr
+    line: int = 0
+
+
+@dataclass
+class If:
+    cond: BinOp
+    then_body: list
+    else_body: list = field(default_factory=list)
+    line: int = 0
+
+
+@dataclass
+class While:
+    cond: BinOp
+    body: list
+    line: int = 0
+
+
+@dataclass
+class For:
+    init: Optional[object]     # VarDecl, Assign, ArrayAssign or None
+    cond: BinOp
+    update: Optional[object]   # Assign, ArrayAssign or None
+    body: list
+    line: int = 0
+
+
+@dataclass
+class Return:
+    value: Expr
+    line: int = 0
+
+
+@dataclass
+class Print:
+    value: Expr
+    line: int = 0
+
+
+@dataclass
+class ExprStmt:
+    """A function call used as a statement: `f(x);`."""
+    expr: FuncCall
+    line: int = 0
+
+
+# ------------------------------------------------------------------ top level
+@dataclass
+class FunctionDef:
+    name: str
+    params: List[str]
+    body: list
+    line: int = 0
+
+
+@dataclass
+class Program:
+    functions: List[FunctionDef]
+    body: list                 # top-level statements = the main program
+    line: int = 1
+
+
+# ------------------------------------------------------------------- helpers
+def has_call(expr):
+    """True if evaluating `expr` calls a function (calls may print)."""
+    if isinstance(expr, FuncCall):
+        return True
+    if isinstance(expr, BinOp):
+        return has_call(expr.left) or has_call(expr.right)
+    if isinstance(expr, Ternary):
+        return has_call(expr.cond) or has_call(expr.then_expr) or has_call(expr.else_expr)
+    if isinstance(expr, ArrayAccess):
+        return has_call(expr.index)
+    return False
+
+
+def dump(node, indent=0):
+    """Pretty-print an AST as an indented tree (used by `--ast`)."""
+    pad = "  " * indent
+    if isinstance(node, list):
+        return "\n".join(dump(n, indent) for n in node)
+    name = type(node).__name__
+    simple, children = [], []
+    for key, value in vars(node).items():
+        if key == "line":
+            continue
+        if isinstance(value, list) and value and not isinstance(value[0], str):
+            children.append((key, value))
+        elif hasattr(value, "__dataclass_fields__"):
+            children.append((key, value))
+        else:
+            simple.append(f"{key}={value!r}")
+    out = [f"{pad}{name}({', '.join(simple)})"]
+    for key, value in children:
+        out.append(f"{pad}  {key}:")
+        out.append(dump(value, indent + 2))
+    return "\n".join(out)
