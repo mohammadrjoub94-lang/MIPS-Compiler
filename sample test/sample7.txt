@@ -1,0 +1,17 @@
+// sample7: copy propagation and the dead copies it leaves behind
+// targets: copy (reads of b replaced by a), cp (constant after a = 2)
+int a = 11;
+int b;
+int c;
+int d;
+int e;
+b = a;
+c = b + 1;
+d = b * c;
+e = d;
+print(e - b);
+print(c + e);
+a = 2;
+b = a;
+c = b + b;
+print(c);

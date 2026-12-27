@@ -1,0 +1,27 @@
+// sample11: unreachable code
+// targets: uce (constant conditions, code after return), cf
+int f(int v) {
+    return v + 1;
+    v = v * 100;
+    print(v);
+}
+int x = 0;
+int y;
+if (3 > 5) {
+    x = 1;
+    print(111);
+}
+y = 2;
+if (2 * 4 >= 8) {
+    print(y);
+} else {
+    print(222);
+}
+while (1 > 2) {
+    print(333);
+}
+for (x = 5; 0 != 0; x = x + 1) {
+    print(444);
+}
+print(x);
+print(f(41));
