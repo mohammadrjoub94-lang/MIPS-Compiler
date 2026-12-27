@@ -1,0 +1,14 @@
+// sample9: identities that appear only after folding
+// targets: alg (x * (2 - 1), y + (3 - 3)), cf
+int a[3];
+int i;
+int s = 0;
+for (i = 0; i < 3; i = i + 1) {
+    a[i] = (i + 1) * (5 - 4) + (2 * 0);
+}
+for (i = 0; i < 3; i = i + 1) {
+    s = s + a[i] * 1 - 0;
+}
+print(s);
+print(s * (7 - 7) + s);
+print(a[2] - a[2]);
