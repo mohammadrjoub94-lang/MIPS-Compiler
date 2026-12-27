@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""MiniC -> MIPS32 (MARS) compiler.
+
+    python compiler.py input.txt -o output.asm                 # baseline (--opt none)
+    python compiler.py input.txt -o output.asm --opt cf        # one optimization
+    python compiler.py input.txt -o output.asm --opt cp,cf     # several, in order
+    python compiler.py input.txt -o output.asm --opt cf --metrics
+    python compiler.py input.txt --ast                         # print the AST
+"""
+
+import argparse
+import copy
+import sys
+
+from ast_nodes import dump
+from codegen import CodeGen
+from errors import CompileError
+from optimizations import PASSES
+from optimizations import mips_utils
+from parser import parse
+from semantic import analyze
+
+
+def parse_flags(text):
+    """'none' -> [];  'cp,cf' -> ['cp', 'cf']. Raises ValueError on bad flags."""
+    if text in (None, "", "none"):
+        return []
+    flags = [f.strip() for f in text.split(",") if f.strip()]
+    bad = [f for f in flags if f not in PASSES]
+    if bad:
+        raise ValueError(f"unknown optimization flag(s): {', '.join(bad)} "
+                         f"(choose from: none, {', '.join(PASSES)})")
+    return flags
+
+
+def compile_source(source, flags=()):
+    """Compile source text. Returns (asm_text, [pass objects with metrics])."""
+    program = analyze(parse(source))
+    passes = [PASSES[f]() for f in flags]
+
+    program = copy.deepcopy(program)
+    for p in passes:
+        if p.stage == "ast":
+            program = p.run(program)
+
+    cg = CodeGen()
+    for p in passes:
+        if p.stage == "codegen":
+            cg = p.run(cg)
+    asm = cg.generate(program)
+
+    mips_passes = [p for p in passes if p.stage == "mips"]
+    if mips_passes:
+        lines = mips_utils.parse(asm)
+        for p in mips_passes:
+            lines = p.run(lines)
+        asm = mips_utils.render(lines)
+    return asm, passes
+
+
+def count_instructions(asm):
+    """Instruction lines only: no labels, directives, comments or blank lines.
+    A line such as `L1: add $t0, $t1, $t2` still counts as one instruction."""
+    n = 0
+    for line in asm.splitlines():
+        text = line.split("#", 1)[0].strip()
+        if ":" in text:
+            text = text.split(":", 1)[1].strip()     # drop a leading label
+        if text and not text.startswith("."):
+            n += 1
+    return n
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="MiniC -> MIPS32 compiler for MARS")
+    ap.add_argument("input", help="source program (.txt)")
+    ap.add_argument("-o", "--output", help="output .asm file (default: stdout)")
+    ap.add_argument("--opt", default="none",
+                    help=f"none, or one/more of: {', '.join(PASSES)} (comma-separated)")
+    ap.add_argument("--metrics", action="store_true", help="print optimization metrics")
+    ap.add_argument("--ast", action="store_true", help="print the (optimized) AST and exit")
+    args = ap.parse_args(argv)
+
+    try:
+        flags = parse_flags(args.opt)
+    except ValueError as e:
+        ap.error(str(e))
+    try:
+        with open(args.input, encoding="utf-8") as f:
+            source = f.read()
+    except OSError as e:
+        print(f"error: cannot read {args.input}: {e.strerror}", file=sys.stderr)
+        return 1
+
+    try:
+        if args.ast:
+            program = analyze(parse(source))
+            for f in flags:
+                p = PASSES[f]()
+                if p.stage == "ast":
+                    program = p.run(program)
+            print(dump(program))
+            return 0
+        asm, passes = compile_source(source, flags)
+    except CompileError as e:
+        print(f"{args.input}: {e}", file=sys.stderr)
+        return 1
+
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(asm)
+    else:
+        sys.stdout.write(asm)
+
+    if args.metrics:
+        baseline_asm, _ = compile_source(source, [])
+        base, opt = count_instructions(baseline_asm), count_instructions(asm)
+        reduction = (base - opt) / base * 100 if base else 0.0
+        out = sys.stderr if not args.output else sys.stdout
+        print(f"== metrics: {args.input}  --opt {args.opt}", file=out)
+        for p in passes:
+            print(f"[{p.flag}] {p.title}", file=out)
+            for key, value in p.metrics.items():
+                print(f"    {key:<32}{value}", file=out)
+        print(f"instructions: baseline {base}, optimized {opt}, reduction {reduction:.2f}%", file=out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
