@@ -1,0 +1,74 @@
+"""Lexer: turns source text into a list of tokens, each with its line number."""
+
+from dataclasses import dataclass
+
+from errors import CompileError
+
+KEYWORDS = {"int", "if", "else", "while", "for", "return", "print"}
+
+# Two-character operators are tried before one-character ones.
+TWO_CHAR = {"==", "!=", "<=", ">="}
+ONE_CHAR = set("+-*=<>?:;,(){}[]")
+
+MAX_INT = 2**31 - 1
+
+
+@dataclass
+class Token:
+    kind: str      # "INT", "IDENT", "KEYWORD", "OP" or "EOF"
+    value: object  # int for INT, str otherwise
+    line: int
+
+    def __repr__(self):
+        return f"Token({self.kind}, {self.value!r}, line {self.line})"
+
+
+def tokenize(source):
+    """Return the token list for `source`. Raises CompileError on bad input."""
+    tokens = []
+    i, line, n = 0, 1, len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+        elif ch in " \t\r":
+            i += 1
+        elif source.startswith("//", i):                 # line comment
+            while i < n and source[i] != "\n":
+                i += 1
+        elif source.startswith("/*", i):                 # block comment
+            start_line = line
+            end = source.find("*/", i + 2)
+            if end == -1:
+                raise CompileError("Lexical", "unterminated comment", start_line)
+            line += source.count("\n", i, end)
+            i = end + 2
+        elif ch.isdigit():
+            j = i
+            while j < n and source[j].isdigit():
+                j += 1
+            if j < n and (source[j].isalpha() or source[j] == "_"):
+                raise CompileError("Lexical", f"invalid number '{source[i:j + 1]}'", line)
+            value = int(source[i:j])
+            if value > MAX_INT:
+                raise CompileError("Lexical", f"integer {value} does not fit in 32 bits", line)
+            tokens.append(Token("INT", value, line))
+            i = j
+        elif ch.isalpha() or ch == "_":
+            j = i
+            while j < n and (source[j].isalnum() or source[j] == "_"):
+                j += 1
+            word = source[i:j]
+            tokens.append(Token("KEYWORD" if word in KEYWORDS else "IDENT", word, line))
+            i = j
+        elif source[i:i + 2] in TWO_CHAR:
+            tokens.append(Token("OP", source[i:i + 2], line))
+            i += 2
+        elif ch in ONE_CHAR:
+            tokens.append(Token("OP", ch, line))
+            i += 1
+        else:
+            raise CompileError("Lexical", f"unexpected character '{ch}'", line)
+    tokens.append(Token("EOF", None, line))
+    return tokens
