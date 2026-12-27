@@ -1,0 +1,22 @@
+// sample6: local constant propagation
+// targets: cp (constants replace variable reads), copy
+int width = 8;
+int height = 5;
+int area;
+int perim;
+int k;
+int m;
+area = width * height;
+perim = 2 * width + 2 * height;
+k = 3;
+m = k;
+print(area + k);
+print(perim - m);
+width = 10;
+area = width * height;
+print(area);
+if (width > height) {
+    k = width - height;
+    print(k);
+}
+print(m + width);
