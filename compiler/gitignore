@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+Mars.jar
+tests/outputs/.eval_*
+.eval_*
