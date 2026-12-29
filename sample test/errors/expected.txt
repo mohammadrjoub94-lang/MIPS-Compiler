@@ -1,0 +1,15 @@
+# file                         line  kind      message fragment
+undeclared.txt                 2     Semantic  'y' is not declared
+duplicate.txt                  3     Semantic  already declared
+array_no_index.txt             3     Semantic  used without an index
+scalar_indexed.txt             3     Semantic  not an array
+arg_mismatch.txt               5     Semantic  expects 2 argument(s) but got 1
+undefined_function.txt         2     Semantic  'g' is not defined
+missing_semicolon.txt          2     Syntax    expected ';'
+bad_character.txt              2     Lexical   unexpected character '@'
+return_outside.txt             2     Semantic  only allowed inside a function
+comparison_value.txt           3     Semantic  can only be used as a condition
+nested_call.txt                5     Semantic  only the main program may call
+missing_brace.txt              3     Syntax    missing '}'
+condition_not_comparison.txt   2     Semantic  condition must be a comparison
+index_out_of_bounds.txt        2     Semantic  out of bounds

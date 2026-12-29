@@ -1,0 +1,11 @@
+// sample1: the example program from the project description
+// targets: ldst (i and y are reloaded again and again), sr ((x + 2) * 4 becomes a shift)
+int a[5];
+int i;
+int x = 3;
+int y;
+y = (x + 2) * 4;
+for (i = 0; i < 5; i = i + 1) {
+    a[i] = i * y;
+}
+print(a[4]);

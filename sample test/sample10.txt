@@ -1,0 +1,18 @@
+// sample10: dead assignments
+// targets: dce (never-read and overwritten assignments), ldst
+int a = 4;
+int b = 6;
+int t;
+int x;
+int y;
+int unused = 99;
+t = a * b;
+x = 5;
+x = 7;
+y = x + 1;
+unused = unused + 1;
+print(y);
+x = a + b;
+x = x * 2;
+print(x);
+t = x + y;

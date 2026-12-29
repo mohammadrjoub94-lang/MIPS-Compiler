@@ -1,0 +1,18 @@
+// sample12: values reused right after they are stored
+// targets: ldst (loads of values still in registers), peep
+int x = 5;
+int y;
+int z;
+int i;
+int total = 0;
+y = x + 1;
+z = x + y;
+print(z);
+y = y * x;
+z = y + y + x;
+print(z);
+for (i = 0; i < 6; i = i + 1) {
+    total = total + i;
+    total = total + total;
+}
+print(total);
